@@ -7,6 +7,7 @@ __pycache__/
 *.zip
 /tmp/
 outputs/
+.claude/
 
 # Include small n-shot and quick test files
 !data/tep_normal.csv

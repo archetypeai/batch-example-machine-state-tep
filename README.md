@@ -251,6 +251,17 @@ python 4_download_outputs/download_outputs.py <job_id> outputs/
 python 5_evaluate/evaluate_results.py <job_id>
 ```
 
+### Results (baseline runs)
+
+Two runs on the full 15.3M-row inference split:
+
+| Config | window | metric | k | weights | Accuracy | Macro F1 | Fault Recall |
+|---|---|---|---|---|---|---|---|
+| v3        | 64 | euclidean | 5 | uniform  | 0.506 | 0.461 | 0.476 |
+| optimized | 16 | cosine    | 3 | distance | 0.537 | 0.479 | 0.521 |
+
+Both under-perform the always-predict-fault baseline (0.84 accuracy on this class distribution). The model systematically over-predicts `normal`, capping fault recall around ~50%. Threshold tuning, more n-shot examples, or larger/more-varied shot sets are likely next steps.
+
 ## 7. Config Optimization
 
 ```bash
