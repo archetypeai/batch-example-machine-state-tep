@@ -67,7 +67,7 @@ TERMINAL_STATUSES = {"COMPLETED", "FAILED", "CANCELLED"}
 def create_job(name, config):
     payload = {
         "name": name, "pipeline_type": "batch",
-        "pipeline_key": "machine-state-job-pipeline",
+        "pipeline_key": "machine-state-classification",
         "inputs": {"worker.inference": [{"file_id": INFERENCE_FILE}], "worker.n_shots": N_SHOT_FILES},
         "parameters": {"worker": {"parallelism": 1, "config": config}},
     }
