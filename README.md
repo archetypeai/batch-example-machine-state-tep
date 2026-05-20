@@ -189,7 +189,7 @@ See [2_upload/upload_multipart_curl.md](2_upload/upload_multipart_curl.md).
 
 ### Machine State Job Pipeline
 
-**Pipeline key:** `machine-state-job-pipeline`
+**Pipeline key:** `machine-state-classification`
 
 **Model type:** `omega_1_4_base`
 

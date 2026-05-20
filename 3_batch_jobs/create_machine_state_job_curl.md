@@ -20,7 +20,7 @@ curl -s -X POST "$BASE_URL/batch/jobs" \
   -d '{
     "name": "tep-classification-curl",
     "pipeline_type": "batch",
-    "pipeline_key": "machine-state-job-pipeline",
+    "pipeline_key": "machine-state-classification",
     "inputs": {
       "worker.inference": [{"file_id": "tep_inference.csv"}],
       "worker.n_shots": [

@@ -51,7 +51,7 @@ N_SHOT_FILES = [
 JOB_PAYLOAD = {
     "name": "tep-classification",
     "pipeline_type": "batch",
-    "pipeline_key": "machine-state-job-pipeline",
+    "pipeline_key": "machine-state-classification",
     "inputs": {
         "worker.inference": [{"file_id": "tep_inference.csv"}],
         "worker.n_shots": N_SHOT_FILES,
