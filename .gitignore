@@ -1,7 +1,7 @@
 .env
 .DS_Store
 myenv/
-data/
+data/*
 __pycache__/
 *.pyc
 *.zip
@@ -13,3 +13,5 @@ outputs/
 !data/tep_normal.csv
 !data/tep_fault.csv
 !data/tep_quick_test_200.csv
+!data/tep_opt_slice.csv
+!data/tep_zscore_stats.json
