@@ -27,12 +27,21 @@ with open(ENV_PATH) as f:
         line = line.strip()
         if "=" in line and not line.startswith("#"):
             k, v = line.split("=", 1)
-            os.environ[k] = v
+            os.environ.setdefault(k, v)
 
-API_KEY = os.environ["ATAI_API_KEY"]
-API_ENDPOINT = os.environ["ATAI_API_ENDPOINT"]
-BASE_URL = f"{API_ENDPOINT}/v0.5"
-AUTH = {"Authorization": f"Bearer {API_KEY}"}
+# --env {dev,stage,prod} parsed in main() so it can interleave with --as.
+def _resolve_env(env_arg: str):
+    suffix = {"dev": "", "stage": "_STAGE", "prod": "_PROD"}.get(env_arg)
+    if suffix is None:
+        print(f"Unknown --env: {env_arg}. Use dev | stage | prod.", file=sys.stderr)
+        sys.exit(1)
+    return os.environ[f"ATAI_API_KEY{suffix}"], os.environ[f"ATAI_API_ENDPOINT{suffix}"]
+
+
+API_KEY = None
+API_ENDPOINT = None
+BASE_URL = None
+AUTH = None
 
 
 # ---------------------------------------------------------------------------
@@ -91,13 +100,35 @@ def abort_upload(upload_id: str):
 # Main
 # ---------------------------------------------------------------------------
 def main():
-    if len(sys.argv) < 2:
-        print(f"Usage: {sys.argv[0]} <file_path>")
+    global API_KEY, API_ENDPOINT, BASE_URL, AUTH
+    args = sys.argv[1:]
+    rename_to = None
+    env_arg = "dev"
+    if "--as" in args:
+        i = args.index("--as")
+        if i + 1 >= len(args):
+            print("Usage: --as requires a file_id argument")
+            sys.exit(1)
+        rename_to = args[i + 1]
+        args = args[:i] + args[i + 2:]
+    if "--env" in args:
+        i = args.index("--env")
+        if i + 1 >= len(args):
+            print("Usage: --env requires dev | stage | prod")
+            sys.exit(1)
+        env_arg = args[i + 1].lower()
+        args = args[:i] + args[i + 2:]
+    if not args:
+        print(f"Usage: {sys.argv[0]} <file_path> [--as <file_id>] [--env dev|stage|prod]")
         sys.exit(1)
 
-    file_path = sys.argv[1]
+    API_KEY, API_ENDPOINT = _resolve_env(env_arg)
+    BASE_URL = f"{API_ENDPOINT}/v0.5"
+    AUTH = {"Authorization": f"Bearer {API_KEY}"}
+
+    file_path = args[0]
     file_size = os.path.getsize(file_path)
-    filename = os.path.basename(file_path)
+    filename = rename_to if rename_to else os.path.basename(file_path)
 
     print(f"{'='*60}")
     print(f" Archetype AI Multipart Upload")

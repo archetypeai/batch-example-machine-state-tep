@@ -22,10 +22,25 @@ with open(ENV_PATH) as f:
         line = line.strip()
         if "=" in line and not line.startswith("#"):
             k, v = line.split("=", 1)
-            os.environ[k] = v
+            os.environ.setdefault(k, v)
 
-API_KEY = os.environ["ATAI_API_KEY"]
-API_ENDPOINT = os.environ["ATAI_API_ENDPOINT"]
+# --env {dev,stage,prod} — picks which credential pair to use.
+# Defaults to dev (ATAI_API_KEY / ATAI_API_ENDPOINT).
+_env_arg = "dev"
+if "--env" in sys.argv:
+    _i = sys.argv.index("--env")
+    if _i + 1 < len(sys.argv):
+        _env_arg = sys.argv[_i + 1].lower()
+        sys.argv = sys.argv[:_i] + sys.argv[_i + 2:]
+
+_suffix = {"dev": "", "stage": "_STAGE", "prod": "_PROD"}.get(_env_arg)
+if _suffix is None:
+    print(f"Unknown --env: {_env_arg}. Use dev | stage | prod.", file=sys.stderr)
+    sys.exit(1)
+
+API_KEY = os.environ[f"ATAI_API_KEY{_suffix}"]
+API_ENDPOINT = os.environ[f"ATAI_API_ENDPOINT{_suffix}"]
+print(f"  Using env: {_env_arg} ({API_ENDPOINT})")
 BASE_URL = f"{API_ENDPOINT}/v0.5"
 AUTH = {"Authorization": f"Bearer {API_KEY}"}
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
@@ -55,10 +70,10 @@ FIXED_PARAMS = {
     "model_type": "omega_1_4_base",
 }
 
-INFERENCE_FILE = "tep_quick_test_200.csv"
+INFERENCE_FILE = "tep_opt_slice_v3.csv"
 N_SHOT_FILES = [
-    {"file_id": "tep_normal.csv", "metadata": {"class": "normal"}},
-    {"file_id": "tep_fault.csv", "metadata": {"class": "fault"}},
+    {"file_id": "tep_normal_v3.csv", "metadata": {"class": "normal"}},
+    {"file_id": "tep_fault_v3.csv", "metadata": {"class": "fault"}},
 ]
 
 TERMINAL_STATUSES = {"COMPLETED", "FAILED", "CANCELLED"}

@@ -8,7 +8,7 @@ Uses the `omega_1_4_base` model with the `/v0.5/batch/jobs` endpoint.
 
 | Step | Script | Description |
 |------|--------|-------------|
-| Prepare data | `1_prepare_data/` | Convert TEP CSVs, generate n-shot/inference splits |
+| Prepare data | `1_prepare_data/` | Convert TEP CSVs, generate n-shot/inference/opt_slice splits (z-scored by default) |
 | Upload | `2_upload/` | Multipart presigned URL upload (Python, shell, curl) |
 | Batch jobs | `3_batch_jobs/` | Machine State classification (binary: normal vs fault) |
 | Download | `4_download_outputs/` | Paginated output download via presigned S3 URLs |
@@ -27,6 +27,8 @@ cd archetypeai-batch-examples-tep
 # Configure credentials
 cp .env.example .env
 # Edit .env with your ATAI_API_KEY and ATAI_API_ENDPOINT
+# Optional: add ATAI_API_KEY_PROD / ATAI_API_ENDPOINT_PROD for `--env prod`
+# Optional: add ATAI_API_KEY_STAGE / ATAI_API_ENDPOINT_STAGE for `--env stage`
 
 # Create a virtual environment
 python3 -m venv myenv
@@ -75,7 +77,7 @@ This project uses the **Rieth et al. (2017)** extended version with **500 indepe
 | `normal` | Plant operating normally (fault-free simulations + pre-fault samples) |
 | `fault` | Plant experiencing one of 21 fault types |
 
-In faulty simulations, the fault is introduced at sample 20 (training, hour 1) or sample 160 (testing, hour 8). Rows before the fault introduction point are labeled `normal`.
+In faulty simulations, the fault is introduced at sample 20 (training, hour 1) or sample 160 (testing, hour 8). Rows before the fault introduction point are labeled `normal`. Across the 15.3M labeled rows the class distribution is approximately **16% normal / 84% fault** — meaning a trivial always-predict-`fault` classifier would score 0.84 accuracy (the "majority baseline" cited below).
 
 ### The 21 Fault Types
 
@@ -137,39 +139,62 @@ Output: `data/tep_raw_labeled.csv`
 ### Step 2: Generate n-shot files and split data
 
 ```bash
+# Default: z-scored (recommended, pairs with omega_1_4_base)
 python 1_prepare_data/generate_labels.py
+
+# Optional: raw (no normalization)
+python 1_prepare_data/generate_labels.py --no-zscore
 ```
 
 Output files:
 
 | File | Rows | Description |
 |------|------|-------------|
-| `tep_normal.csv` | 2,000 | N-shot: normal operation (contiguous block) |
-| `tep_fault.csv` | 2,000 | N-shot: fault period (contiguous block) |
-| `tep_inference.csv` | Remaining | Batch inference (no label) |
-| `tep_quick_test_200.csv` | 200 | Quick test -- contiguous block |
+| `tep_normal.csv` | 2,000 | N-shot: normal operation (longest contiguous run, z-scored) |
+| `tep_fault.csv` | 2,000 | N-shot: fault period (**stitched from 3 longest fault runs**, z-scored) |
+| `tep_inference.csv` | 15,325,800 | Batch inference (no label, z-scored, ~7.2 GB) |
+| `tep_quick_test_200.csv` | 200 | Quick test -- contiguous block (z-scored) |
+| `tep_opt_slice.csv` | 4,000 | **NEW** — class-balanced contiguous slice (2,000 normal + 2,000 fault stitched) for the 96-combo optimizer (z-scored) |
+| `tep_zscore_stats.json` | — | **NEW** — per-channel mean/std from the full labeled CSV; lets shots + inference live in the same feature space |
 
-> **Important: Contiguous quick test sampling.** The quick test uses a contiguous block of 200 consecutive rows from a single simulation, NOT randomly sampled rows. Random sampling destroys temporal ordering.
+> **Why stitched fault shots?** TEP's longest contiguous single-fault run in the labeled CSV is only **801 rows** — well short of `N_SHOT_PER_CLASS = 2000`. The original prep silently took `[run_start, run_start + 2000)`, which filled rows 801–1999 of `tep_fault.csv` with **normal data from past the fault-run end**. The new prep stitches the 3 longest fault runs together to reach 2,000 fault-only rows. There are 2 chimeric boundary windows (where the sliding window crosses a stitch point) — small price for a clean fault library.
+
+> **Why z-score?** TEP's 52 channels span ~3.7–4.1 decades of magnitude (e.g. `xmeas_3` ≈ 269 vs `xmeas_39` ≈ 0.05). Global per-channel z-scoring (using stats computed once from the full labeled CSV and persisted to `tep_zscore_stats.json`) puts every channel on a comparable scale before the encoder sees it. See [Full-run comparison](#full-run-comparison) below for measured impact.
+
+> **Why a class-balanced opt_slice?** The 96-combo grid search needs a meaningful F1 signal. The original prep evaluated against `tep_quick_test_200.csv`, a 200-row block that's too small to discriminate configs. `tep_opt_slice.csv` is 4,000 contiguous rows (2,000 normal + 2,000 fault, stitched the same way as `tep_fault.csv`) — class-balanced specifically so macro F1 over the optimizer's grid has signal.
 
 ### Workflow
 
 ```
 1. Upload 2 n-shot example files (tep_normal.csv, tep_fault.csv)
-2. Upload inference data (tep_inference.csv)
-3. Run Machine State batch job to classify into normal / fault
-4. Download outputs and evaluate predictions
+2. Upload inference data (tep_inference.csv, 7.2 GB)
+3. Upload tep_opt_slice.csv (only if running 3_batch_jobs/optimize_config.py)
+4. Run Machine State batch job to classify into normal / fault
+5. Download outputs and evaluate predictions
 ```
 
 ## 4. Upload Files
 
+The upload script supports `--env dev|stage|prod` (defaults to `dev` — picks `ATAI_API_KEY` / `ATAI_API_ENDPOINT`; `prod` picks `ATAI_API_KEY_PROD` / `ATAI_API_ENDPOINT_PROD`; same for `stage`). It also supports `--as <file_id>` to upload under a different file_id than the local filename.
+
 ### Python
 
 ```bash
-python 2_upload/upload_multipart.py data/tep_normal.csv
-python 2_upload/upload_multipart.py data/tep_fault.csv
-python 2_upload/upload_multipart.py data/tep_inference.csv
-python 2_upload/upload_multipart.py data/tep_quick_test_200.csv
+# N-shot files (2 classes)
+python 2_upload/upload_multipart.py --env prod --as tep_normal_v3.csv data/tep_normal.csv
+python 2_upload/upload_multipart.py --env prod --as tep_fault_v3.csv data/tep_fault.csv
+
+# Inference data (~7.2 GB, ~10-15 min)
+python 2_upload/upload_multipart.py --env prod --as tep_inference_v3.csv data/tep_inference.csv
+
+# Optimizer slice (only if running the optimizer)
+python 2_upload/upload_multipart.py --env prod --as tep_opt_slice_v3.csv data/tep_opt_slice.csv
+
+# Quick test (optional)
+python 2_upload/upload_multipart.py --env prod --as tep_quick_test_200.csv data/tep_quick_test_200.csv
 ```
+
+The `_v3` file_id suffix avoids collisions with files uploaded under prior prep generations. Local file paths stay as the canonical names; only the platform-side `file_id` is suffixed.
 
 ### Shell Script
 
@@ -178,6 +203,7 @@ chmod +x 2_upload/upload_multipart.sh
 ./2_upload/upload_multipart.sh data/tep_normal.csv
 ./2_upload/upload_multipart.sh data/tep_fault.csv
 ./2_upload/upload_multipart.sh data/tep_inference.csv
+./2_upload/upload_multipart.sh data/tep_opt_slice.csv
 ./2_upload/upload_multipart.sh data/tep_quick_test_200.csv
 ```
 
@@ -219,9 +245,14 @@ worker:
 
 At 3-minute sampling, `window_size=64` covers ~3.2 hours of process data per classification.
 
-**Python:**
 ```bash
-python 3_batch_jobs/create_machine_state_job.py
+# Default config (w=64, k=5, euclidean, uniform)
+python 3_batch_jobs/create_machine_state_job.py --env prod
+
+# Override config from the command line
+python 3_batch_jobs/create_machine_state_job.py --env prod \
+  --name tep-optimized-w32-k11-cos \
+  --window 32 --k 11 --metric cosine --weights uniform
 ```
 
 **Shell:**
@@ -251,21 +282,67 @@ python 4_download_outputs/download_outputs.py <job_id> outputs/
 python 5_evaluate/evaluate_results.py <job_id>
 ```
 
-### Results (baseline runs)
+### Full-run comparison
 
-Two runs on the full 15.3M-row inference split:
+Both runs use the contiguous-shot + z-scored + stitched-fault prep shipped 2026-05-25 (`tep_inference_v3.csv` / `tep_normal_v3.csv` / `tep_fault_v3.csv`). Ran on the prod endpoint.
 
-| Config | window | metric | k | weights | Accuracy | Macro F1 | Fault Recall |
-|---|---|---|---|---|---|---|---|
-| v3        | 64 | euclidean | 5 | uniform  | 0.506 | 0.461 | 0.476 |
-| optimized | 16 | cosine    | 3 | distance | 0.537 | 0.479 | 0.521 |
+#### Default config (w=64, k=5, euclidean, uniform)
 
-Both under-perform the always-predict-fault baseline (0.84 accuracy on this class distribution). The model systematically over-predicts `normal`, capping fault recall around ~50%. Threshold tuning, more n-shot examples, or larger/more-varied shot sets are likely next steps.
+```
+  Accuracy:           49.95%
+
+  Confusion Matrix:
+                      Pred Normal  Pred Fault
+  Actual Normal           1,651,870       856,030
+  Actual Fault            6,814,270    6,003,567
+
+  Normal:    precision=19.5%, recall=65.9%, F1=0.3011
+  Fault:     precision=87.5%, recall=46.8%, F1=0.6102
+  Macro F1:  0.4556
+```
+
+#### Optimized config (w=32, k=11, cosine, uniform)
+
+The grid-search winner picked by macro F1 on `tep_opt_slice_v3.csv` (4,000-row class-balanced slice). On that slice it scored F1 0.714. At full scale:
+
+```
+  Accuracy:           54.28%
+
+  Confusion Matrix:
+                      Pred Normal  Pred Fault
+  Actual Normal           1,607,953       899,947
+  Actual Fault            6,106,296    6,711,573
+
+  Normal:    precision=20.8%, recall=64.1%, F1=0.3146
+  Fault:     precision=88.2%, recall=52.4%, F1=0.6571
+  Macro F1:  0.4858
+```
+
+### Results comparison
+
+| Config | Accuracy | Normal F1 | Fault F1 | Macro F1 |
+|--------|----------|-----------|----------|----------|
+| Default (w=64, k=5, euclidean) | 49.95%     | 0.3011 | 0.6102 | 0.4556     |
+| Optimized (w=32, k=11, cosine) | **54.28%** | 0.3146 | **0.6571** | **0.4858** |
+| Δ | **+4.3pp** | +0.0135 | +0.0469 | +0.0302 |
+
+**Takeaways:**
+
+1. **The optimizer's grid winner does transfer at full scale** (+4.3pp accuracy / +0.03 macro F1 / +0.047 fault F1). This is unusual for this benchmark cohort: SWaT and Volve both saw their `quick_test` grid winners regress on the full run. TEP's full-run distribution (84% fault / 16% normal) is closer to balanced than SWaT's (96/4), so the 4,000-row class-balanced `opt_slice` is a reasonable proxy for full-run F1 — the optimizer is effectively measuring what we care about.
+2. **Both configs systematically over-predict `normal`.** With a 16% normal base rate the model predicts ~50% normal — over-flagging by ~3×. Fault recall caps around 52% as a result. This is the underlying signal-discrimination challenge that prep + grid search can't fix: the 21 distinct fault mechanisms collapsed into a single `fault` class span very different process signatures, so any single decision boundary in embedding space leaves a large fraction of fault windows on the wrong side. The historical "Matches the reported 53.7%" reference noted this exact limitation.
+3. **The stitched-fault fix matters even though the headline number moved little.** Pre-fix, `tep_fault.csv` had ~1,200 normal rows mislabeled as fault — the n-shot library was contaminated. The prior published 53.7% optimized was achieved *despite* that contamination. The new prep's 54.28% is +0.6pp on top with a clean fault library.
+
+### Comparison to previous published baselines
+
+| Config | Prior prep | New prep (z-scored + stitched-fault) |
+|---|---|---|
+| Default | 50.6% / F1 0.461 / fault recall 0.476 | 49.95% / F1 0.456 / fault recall 0.468 |
+| Optimized | 53.7% / F1 0.479 / fault recall 0.521 (w=16, k=3, cosine, distance) | **54.28% / F1 0.486 / fault recall 0.524** (w=32, k=11, cosine, uniform) |
 
 ## 7. Config Optimization
 
 ```bash
-python 3_batch_jobs/optimize_config.py
+python 3_batch_jobs/optimize_config.py --env prod
 ```
 
 | Parameter | Values | Description |
@@ -275,13 +352,16 @@ python 3_batch_jobs/optimize_config.py
 | `metric` | euclidean, cosine, manhattan | Distance metric |
 | `weights` | uniform, distance | KNN weight function |
 
-**96 combinations** in parallel batches of 10.
+**96 combinations** in parallel batches of 10. Evaluated against `tep_opt_slice_v3.csv` (4,000-row class-balanced contiguous slice — 2,000 normal + 2,000 fault stitched) instead of the older 200-row `quick_test`. The class-balanced slice gives the optimizer a macro-F1 signal that transfers cleanly to the full-run results (see [Full-run comparison](#full-run-comparison)).
+
+Choose by **F1, not accuracy** — TEP's 84/16 fault/normal distribution makes the accuracy winner susceptible to the trivial always-predict-fault classifier.
 
 ### Design Considerations
 
-- **Simulation boundaries**: Each simulation run is 500–960 rows. Sliding windows that cross simulation boundaries may see discontinuities. With window=64, this affects ~6% of windows at boundaries.
+- **Simulation boundaries**: Each simulation run is 500–960 rows. Sliding windows that cross simulation boundaries see discontinuities. With window=64, this affects ~6% of windows at boundaries.
 - **Pre-fault normal rows**: In faulty simulations, the first 20 (training) or 160 (testing) rows are normal operation before the fault is introduced. These are correctly labeled `normal`.
-- **Fault diversity**: The 21 faults range from easy step changes to hard-to-detect slow drifts and unknown mechanisms. Binary classification aggregates all faults together.
+- **Fault diversity**: The 21 faults range from easy step changes to hard-to-detect slow drifts and unknown mechanisms. Binary classification aggregates all faults together — this is the headline ceiling on what KNN over a generic encoder can deliver here.
+- **Stitched fault block**: `tep_fault.csv` and the fault half of `tep_opt_slice.csv` are stitched from 3 contiguous fault runs each (the longest available are ~800 rows). Each stitch boundary produces 1 chimeric window across the join — `window_size − 1` total bad windows in exchange for a clean fault library.
 
 ## Data Attribution
 
