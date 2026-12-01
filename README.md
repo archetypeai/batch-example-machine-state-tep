@@ -1,393 +1,235 @@
-# Archetype AI Batch Processing Examples (Tennessee Eastman Process)
+# Machine State with a fine-tuned Omega head: Tennessee Eastman Process
 
-End-to-end examples for batch upload, batch inference, and evaluation on the Archetype AI platform using the [Tennessee Eastman Process (TEP)](https://dataverse.harvard.edu/dataset.xhtml?persistentId=doi:10.7910/DVN/6C3JR1) — 15.3 million rows of simulated chemical plant sensor data with 21 fault scenarios across 52 process variables at 3-minute intervals.
+Detect faults in a simulated chemical plant on the Archetype AI platform. A classification head is fine-tuned on Omega embeddings of a few hundred simulation runs, then used by a Machine State batch job to classify the whole TEP testing set as `normal` or `fault`: one 4.35 GB file of 8.64M rows and 52 channels, from 9,000 simulation runs the head has never seen.
 
-Uses the `omega_1_4_base` model with the `/v0.5/batch/jobs` endpoint.
+```mermaid
+flowchart LR
+    A["Rieth et al. TEP CSVs<br/>15.3M rows"] -->|"prepare_tep.py<br/>split by simulation run"| R["Training runs<br/>head files, n-shots, z-score stats"]
+    A --> V["Other training runs<br/>validation, 99K rows"]
+    A --> T["All testing runs<br/>tep_test.csv, 8.64M rows"]
+    R --> F["Fine-tuning job<br/>model omega, method head"]
+    F --> K["checkpoint<br/>ckp_…"]
+    K --> M["Machine State batch job<br/>worker.fine_tune_checkpoint"]
+    V -->|choose the head| M
+    T -->|scored once| M
+    M --> E["evaluate_results.py<br/>accuracy, macro-F1, recall per fault"]
+```
 
-**What's included:**
+| Step | Script | What it does |
+|---|---|---|
+| 1. Prepare | `1_prepare_data/prepare_tep.py` | Split the TEP CSVs by simulation run, z-score, write the files |
+| 2. Upload | `2_upload/upload_files.py` | Multipart upload of the files the jobs read |
+| 3. Fine-tune | `3_fine_tune/create_fine_tune_job.py` | Train an Omega head on training runs, save the best checkpoint |
+| 4. Classify | `4_batch_job/create_machine_state_job.py` | Machine State job that uses the head |
+| 5. Evaluate | `5_evaluate/evaluate_results.py` | Score the predictions against the ground truth |
 
-| Step | Script | Description |
-|------|--------|-------------|
-| Prepare data | `1_prepare_data/` | Convert TEP CSVs, generate n-shot/inference/opt_slice splits (z-scored by default) |
-| Upload | `2_upload/` | Multipart presigned URL upload (Python, shell, curl) |
-| Batch jobs | `3_batch_jobs/` | Machine State classification (binary: normal vs fault) |
-| Download | `4_download_outputs/` | Paginated output download via presigned S3 URLs |
-| Evaluate | `5_evaluate/` | Binary confusion matrix, precision/recall/F1 |
-| Optimize | `3_batch_jobs/optimize_config.py` | Grid search over pipeline hyperparameters |
-
-**Pipeline:** Machine State -- classifies process variable windows into 2 classes (normal vs fault) using n-shot examples + KNN
+**Quick start:** the head files, n-shot files, quick test and validation set are in `data/` (validation via Git LFS). After [Setup](#1-setup) you can go straight to [Step 2: Upload](#step-2-upload). The 4.35 GB test file is too big for the repo: [Step 1](#step-1-prepare-the-data) builds it from the downloaded CSVs in about 2 minutes.
 
 ## 1. Setup
 
 ```bash
-# Clone
-git clone https://github.com/archetypeai/archetypeai-batch-examples-tep.git
-cd archetypeai-batch-examples-tep
+git clone https://github.com/archetypeai/batch-example-machine-state-tep.git
+cd batch-example-machine-state-tep
+git lfs pull
 
-# Configure credentials
-cp .env.example .env
-# Edit .env with your ATAI_API_KEY and ATAI_API_ENDPOINT
-# Optional: add ATAI_API_KEY_PROD / ATAI_API_ENDPOINT_PROD for `--env prod`
-# Optional: add ATAI_API_KEY_STAGE / ATAI_API_ENDPOINT_STAGE for `--env stage`
-
-# Create a virtual environment
+cp .env.example .env          # then set ATAI_API_KEY
 python3 -m venv myenv
 source myenv/bin/activate
 pip install requests
-deactivate
 ```
+
+`.env` holds `ATAI_API_KEY` and `ATAI_API_ENDPOINT` (`.env.example` points at production, `https://platform.u1.archetypeai.app`). A variable already exported in your shell takes precedence over `.env`, and the scripts warn when that happens.
+
+The upload, fine-tune and batch job scripts take `--background [LOG]`: the script keeps running after you close the terminal, keeps a Mac awake, and writes to a log under `outputs/logs/`.
 
 ## 2. Dataset
 
-The Tennessee Eastman Process was created by **Downs & Vogel (1993)** at Eastman Chemical Company as a benchmark for process control and fault detection. It simulates a chemical plant producing two products (G, H) from four reactants (A, C, D, E) through five unit operations:
+The Tennessee Eastman Process (Downs & Vogel, 1993) simulates a chemical plant with a reactor, condenser, separator, recycle compressor and stripper. It is the most widely used benchmark for process fault detection. This example uses the extended simulation set by [Rieth et al. (2017)](https://dataverse.harvard.edu/dataset.xhtml?persistentId=doi:10.7910/DVN/6C3JR1): 500 independent runs of fault-free operation and of each of 20 faults.
 
-1. **Reactor** — exothermic, irreversible reactions
-2. **Condenser** — cools reactor outlet vapor
-3. **Vapor-liquid separator** — separates gas from liquid
-4. **Recycle compressor** — compresses gas for recycle
-5. **Product stripper** — strips reactants from product
+| File | Runs | Samples per run | Fault introduced after |
+|---|---|---:|---:|
+| `TEP_FaultFree_Training.csv` | 500 | 500 | – |
+| `TEP_Faulty_Training.csv` | 20 faults × 500 | 500 | sample 20 (1 h) |
+| `TEP_FaultFree_Testing.csv` | 500 | 960 | – |
+| `TEP_Faulty_Testing.csv` | 20 faults × 500 | 960 | sample 160 (8 h) |
 
-The TEP is the most widely cited benchmark in industrial process monitoring literature.
+Each row is one sample, taken every 3 minutes, of 52 channels: 41 measurements (`xmeas_1`–`xmeas_41`: temperatures, pressures, flows, levels, compositions) and 11 manipulated variables (`xmv_1`–`xmv_11`: valve positions and setpoints).
 
-### Why Process Fault Detection Matters
+**Labels:** every row of a fault-free run is `normal`. In a faulty run, rows up to the fault's introduction are `normal` and the rest are `fault`.
 
-Chemical plants operate under tight safety and quality constraints. Undetected faults can escalate to equipment damage, environmental releases, product quality failures, or safety incidents. Automated fault detection enables:
+**Faults 3, 9 and 15 are left out.** They are widely reported as indistinguishable from normal operation in this benchmark, so their `fault` labels can't be learned from the data. That leaves 17 faults:
 
-1. **Early warning** -- detect deviations before they propagate through the plant
-2. **Reduced downtime** -- identify root cause faster with classified fault types
-3. **Safety** -- prevent hazardous conditions from developing
-4. **Quality assurance** -- maintain product specifications during process upsets
+| Faults | Type |
+|---|---|
+| 1, 2, 4, 5, 6, 7 | Step changes (feed ratio, composition, coolant temperatures, feed loss, header pressure) |
+| 8, 10, 11, 12 | Random variation (feed composition and temperatures, coolant temperatures) |
+| 13 | Slow drift in reaction kinetics |
+| 14 | Sticking reactor coolant valve |
+| 16–20 | Unknown mechanisms |
 
-### Dataset Version
+## 3. Steps
 
-This project uses the **Rieth et al. (2017)** extended version with **500 independent simulation runs per fault class** (22 classes total: 1 normal + 21 faults), available from [Harvard Dataverse](https://dataverse.harvard.edu/dataset.xhtml?persistentId=doi:10.7910/DVN/6C3JR1).
+### Step 1: Prepare the data
 
-| File | Rows | Description |
-|------|------|-------------|
-| `TEP_FaultFree_Training.csv` | 250,000 | 500 sims × 500 samples, normal operation |
-| `TEP_FaultFree_Testing.csv` | 480,000 | 500 sims × 960 samples, normal operation |
-| `TEP_Faulty_Training.csv` | 5,000,000 | 20 faults × 500 sims × 500 samples |
-| `TEP_Faulty_Testing.csv` | 9,600,000 | 20 faults × 500 sims × 960 samples |
-| **Total** | **~15.3M** | **~5.7 GB** |
-
-### Binary Classification: normal vs fault
-
-| Label | Description |
-|-------|-------------|
-| `normal` | Plant operating normally (fault-free simulations + pre-fault samples) |
-| `fault` | Plant experiencing one of 21 fault types |
-
-In faulty simulations, the fault is introduced at sample 20 (training, hour 1) or sample 160 (testing, hour 8). Rows before the fault introduction point are labeled `normal`. Across the 15.3M labeled rows the class distribution is approximately **16% normal / 84% fault** — meaning a trivial always-predict-`fault` classifier would score 0.84 accuracy (the "majority baseline" cited below).
-
-### The 21 Fault Types
-
-| Fault | Type | Description | Difficulty |
-|-------|------|-------------|------------|
-| IDV(1) | Step | A/C feed ratio change | Easy |
-| IDV(2) | Step | B composition change | Easy |
-| IDV(3) | Step | D feed temperature change | Moderate |
-| IDV(4) | Step | Reactor coolant temperature change | Easy |
-| IDV(5) | Step | Condenser coolant temperature change | Easy |
-| IDV(6) | Step | A feed loss | Easy |
-| IDV(7) | Step | C header pressure loss | Easy |
-| IDV(8) | Random | A, B, C feed composition variation | Moderate |
-| IDV(9) | Random | D feed temperature variation | Hard |
-| IDV(10) | Random | C feed temperature variation | Moderate |
-| IDV(11) | Random | Reactor coolant temperature variation | Moderate |
-| IDV(12) | Random | Condenser coolant temperature variation | Moderate |
-| IDV(13) | Slow drift | Reaction kinetics drift | Moderate |
-| IDV(14) | Sticking | Reactor coolant valve sticking | Easy |
-| IDV(15) | Sticking | Condenser coolant valve sticking | Hard |
-| IDV(16-20) | Unknown | Undisclosed fault mechanisms | Hard |
-| IDV(21) | Constant | Stream 4 valve fixed at steady state | Moderate |
-
-### Process Variables (52 total)
-
-| Category | Count | Variables | Description |
-|----------|-------|-----------|-------------|
-| Measured | 41 | xmeas_1 to xmeas_41 | Temperatures, pressures, flow rates, levels, compositions |
-| Manipulated | 11 | xmv_1 to xmv_11 | Valve positions and setpoints |
-
-Sampling rate: **3 minutes** (0.05 hours) per row.
-
-### Download
-
-Download the CSV version from Kaggle:
-
-1. Go to [kaggle.com/datasets/afrniomelo/tep-csv](https://www.kaggle.com/datasets/afrniomelo/tep-csv)
-2. Download (~1.88 GB ZIP, 5.7 GB unzipped)
-3. Place the 4 CSV files in `data/`
+Download the CSV version of the Rieth et al. data from [Kaggle](https://www.kaggle.com/datasets/afrniomelo/tep-csv) (free account, ~1.9 GB zip, 5.7 GB unzipped) and put the 4 CSVs in `data/`. Then:
 
 ```bash
-ls data/
-# TEP_FaultFree_Training.csv  TEP_FaultFree_Testing.csv
-# TEP_Faulty_Training.csv     TEP_Faulty_Testing.csv
+python 1_prepare_data/prepare_tep.py        # ~2 min; --input DIR if the CSVs are elsewhere
 ```
 
-## 3. Prepare Data
+Every simulation run is its own time series, so a window must never span two runs. The script splits **by run** and writes one head file per run:
 
-### Step 1: Convert TEP CSVs
+| Role | Source | Runs | Rows | Used for |
+|---|---|---|---:|---|
+| Head training | Training files | Fault-free 1–40; runs 1–3 of each fault | 44,480 | Training the head |
+| Head validation | Training files | Fault-free 41–48; run 4 of each fault | 12,160 | The fine-tune's own checkpoint selection |
+| N-shot files | Training files | Fault-free 49–52; run 5 of each fault (last 120 samples) | 4,040 | Required by the job (see Step 4) |
+| Validation | Training files | Fault-free 53–80; runs 6–15 of each fault | 99,000 | Choosing between heads |
+| Test | Testing files | All 500 runs of fault-free and of each fault | 8,640,000 | Scored once, at the end |
+
+Every channel is z-scored with the mean and std of all 500 fault-free training runs (`tep_zscore_stats.json`), the usual practice for TEP. Faulty runs keep only their `fault` rows for head training, because the 20 normal rows before the fault are shorter than a window.
+
+| File | Rows | Contents |
+|---|---:|---|
+| `head/tep_head_train_normal_r<run>.csv` | 40 × 500 | Head training data, normal |
+| `head/tep_head_train_fault_f<fault>_r<run>.csv` | 51 × 480 | Head training data, fault |
+| `head/tep_head_val_*.csv` | 25 files | The fine-tune's own validation data |
+| `tep_normal.csv`, `tep_fault.csv` | 2,000, 2,040 | N-shot files |
+| `tep_quick_test.csv` | 1,000 | Fault-free run 81, then fault 1 run 16 |
+| `tep_validation.csv` | 99,000 | The validation runs |
+| `tep_test.csv` | 8,640,000 | The test runs, 4.35 GB (not in the repo) |
+| `tep_<input>_truth.csv` | | The run, fault number and label of every row of each of the three files above, in the same order |
+
+### Step 2: Upload
 
 ```bash
-python 1_prepare_data/convert_tep_data.py
+python 2_upload/upload_files.py           # head files, n-shots, quick test, validation (~80 MB)
+python 2_upload/upload_files.py --full    # also tep_test.csv (4.35 GB, multipart)
 ```
 
-Reads all 4 CSV files, creates per-simulation contiguous time series with sequential timestamps, and labels each row as `normal` or `fault` (accounting for the pre-fault introduction period).
+A file's name becomes its file id. If a file of that name is already uploaded with the same size, it is skipped. If the size differs, the script stops: rerun with `--replace` to delete the old copy and upload again, otherwise jobs would read the old data.
 
-Output: `data/tep_raw_labeled.csv`
-
-### Step 2: Generate n-shot files and split data
+### Step 3: Fine-tune the head
 
 ```bash
-# Default: z-scored (recommended, pairs with omega_1_4_base)
-python 1_prepare_data/generate_labels.py
-
-# Optional: raw (no normalization)
-python 1_prepare_data/generate_labels.py --no-zscore
+python 3_fine_tune/create_fine_tune_job.py --seed 0    # ~6 min
 ```
 
-Output files:
-
-| File | Rows | Description |
-|------|------|-------------|
-| `tep_normal.csv` | 2,000 | N-shot: normal operation (longest contiguous run, z-scored) |
-| `tep_fault.csv` | 2,000 | N-shot: fault period (**stitched from 3 longest fault runs**, z-scored) |
-| `tep_inference.csv` | 15,325,800 | Batch inference (no label, z-scored, ~7.2 GB) |
-| `tep_quick_test_200.csv` | 200 | Quick test -- contiguous block (z-scored) |
-| `tep_opt_slice.csv` | 4,000 | **NEW** — class-balanced contiguous slice (2,000 normal + 2,000 fault stitched) for the 96-combo optimizer (z-scored) |
-| `tep_zscore_stats.json` | — | **NEW** — per-channel mean/std from the full labeled CSV; lets shots + inference live in the same feature space |
-
-> **Why stitched fault shots?** TEP's longest contiguous single-fault run in the labeled CSV is only **801 rows** — well short of `N_SHOT_PER_CLASS = 2000`. The original prep silently took `[run_start, run_start + 2000)`, which filled rows 801–1999 of `tep_fault.csv` with **normal data from past the fault-run end**. The new prep stitches the 3 longest fault runs together to reach 2,000 fault-only rows. There are 2 chimeric boundary windows (where the sliding window crosses a stitch point) — small price for a clean fault library.
-
-> **Why z-score?** TEP's 52 channels span ~3.7–4.1 decades of magnitude (e.g. `xmeas_3` ≈ 269 vs `xmeas_39` ≈ 0.05). Global per-channel z-scoring (using stats computed once from the full labeled CSV and persisted to `tep_zscore_stats.json`) puts every channel on a comparable scale before the encoder sees it. See [Full-run comparison](#full-run-comparison) below for measured impact.
-
-> **Why a class-balanced opt_slice?** The 96-combo grid search needs a meaningful F1 signal. The original prep evaluated against `tep_quick_test_200.csv`, a 200-row block that's too small to discriminate configs. `tep_opt_slice.csv` is 4,000 contiguous rows (2,000 normal + 2,000 fault, stitched the same way as `tep_fault.csv`) — class-balanced specifically so macro F1 over the optimizer's grid has signal.
-
-### Workflow
-
-```
-1. Upload 2 n-shot example files (tep_normal.csv, tep_fault.csv)
-2. Upload inference data (tep_inference.csv, 7.2 GB)
-3. Upload tep_opt_slice.csv (only if running 3_batch_jobs/optimize_config.py)
-4. Run Machine State batch job to classify into normal / fault
-5. Download outputs and evaluate predictions
+```json
+POST /api/fine-tuning/jobs
+{
+  "model": "omega",
+  "seed": 0,
+  "method": {"type": "head", "head": {
+    "hyperparameters": {"batch_size": 32, "n_epochs": 30},
+    "reader": {"window_size": 64, "step_size": 4, "data_columns": ["xmeas_1", "...", "xmv_11"]}
+  }},
+  "training_files":   [{"type": "n_shot", "file_id": "tep_head_train_normal_r001.csv",    "label": "normal", "format": "csv"},
+                       {"type": "n_shot", "file_id": "tep_head_train_fault_f01_r001.csv", "label": "fault",  "format": "csv"}, "..."],
+  "validation_files": [{"type": "n_shot", "file_id": "tep_head_val_normal_r041.csv",      "label": "normal", "format": "csv"}, "..."]
+}
 ```
 
-## 4. Upload Files
+The Omega encoder stays frozen; only a small head on top of its embeddings is trained. The job saves a checkpoint each time its validation score improves, so the highest step is the best. Its id goes to `data/checkpoint_id.txt`, which Step 4 uses.
 
-The upload script supports `--env dev|stage|prod` (defaults to `dev` — picks `ATAI_API_KEY` / `ATAI_API_ENDPOINT`; `prod` picks `ATAI_API_KEY_PROD` / `ATAI_API_ENDPOINT_PROD`; same for `stage`). It also supports `--as <file_id>` to upload under a different file_id than the local filename.
-
-### Python
+Heads vary by seed, so train a few and keep the one that scores best on the validation runs. Checkpoints belong to your organization, so you fine-tune your own.
 
 ```bash
-# N-shot files (2 classes)
-python 2_upload/upload_multipart.py --env prod --as tep_normal_v3.csv data/tep_normal.csv
-python 2_upload/upload_multipart.py --env prod --as tep_fault_v3.csv data/tep_fault.csv
-
-# Inference data (~7.2 GB, ~10-15 min)
-python 2_upload/upload_multipart.py --env prod --as tep_inference_v3.csv data/tep_inference.csv
-
-# Optimizer slice (only if running the optimizer)
-python 2_upload/upload_multipart.py --env prod --as tep_opt_slice_v3.csv data/tep_opt_slice.csv
-
-# Quick test (optional)
-python 2_upload/upload_multipart.py --env prod --as tep_quick_test_200.csv data/tep_quick_test_200.csv
+python 3_fine_tune/create_fine_tune_job.py --seed 1 --tag s1                    # saves data/checkpoint_id_s1.txt
+python 4_batch_job/create_machine_state_job.py --input validation --tag s1
+python 5_evaluate/evaluate_results.py --input validation --tag s1
 ```
 
-The `_v3` file_id suffix avoids collisions with files uploaded under prior prep generations. Local file paths stay as the canonical names; only the platform-side `file_id` is suffixed.
-
-### Shell Script
+### Step 4: Classify with the head
 
 ```bash
-chmod +x 2_upload/upload_multipart.sh
-./2_upload/upload_multipart.sh data/tep_normal.csv
-./2_upload/upload_multipart.sh data/tep_fault.csv
-./2_upload/upload_multipart.sh data/tep_inference.csv
-./2_upload/upload_multipart.sh data/tep_opt_slice.csv
-./2_upload/upload_multipart.sh data/tep_quick_test_200.csv
+python 4_batch_job/create_machine_state_job.py                                      # quick test, 1,000 rows (~30 s)
+python 4_batch_job/create_machine_state_job.py --input validation                   # 99,000 rows (~15 min)
+python 4_batch_job/create_machine_state_job.py --input test --step 8 --background   # 8.64M rows (~3 h)
 ```
 
-### curl Commands
+The head is attached on `worker.fine_tune_checkpoint`:
 
-See [2_upload/upload_multipart_curl.md](2_upload/upload_multipart_curl.md).
-
-## 5. Batch Jobs
-
-### Machine State Job Pipeline
-
-**Pipeline key:** `machine-state-classification`
-
-**Model type:** `omega_1_4_base`
-
-**Config:**
-```yaml
-worker:
-  parallelism: 1
-  config:
-    model_type: "omega_1_4_base"
-    batch_size: 32
-    reader_config:
-      data_columns:
-        - "xmeas_1"
-        - "xmeas_2"
-        - ... (41 measured + 11 manipulated = 52 variables)
-        - "xmv_11"
-      timestamp_column: "timestamp"
-      window_size: 64
-      step_size: 1
-    classifier_config:
-      n_neighbors: 5
-      metric: "euclidean"
-      weights: "uniform"
-      normalize_embeddings: false
-    flush_every_n_iteration: 150
+```json
+POST /api/batch/jobs
+{
+  "pipeline_type": "batch",
+  "pipeline_key": "machine-state-classification",
+  "inputs": {
+    "worker.inference": [{"file_id": "tep_test.csv"}],
+    "worker.n_shots": [
+      {"file_id": "tep_normal.csv", "metadata": {"class": "normal"}},
+      {"file_id": "tep_fault.csv",  "metadata": {"class": "fault"}}
+    ],
+    "worker.fine_tune_checkpoint": [{"kind": "checkpoint", "checkpoint_id": "ckp_...", "metadata": {}}]
+  },
+  "parameters": {"worker": {"parallelism": 1, "config": {
+    "model_type": "omega_1_5_base",
+    "reader_config": {"window_size": 64, "step_size": 8, "timestamp_column": "timestamp", "data_columns": ["xmeas_1", "..."]},
+    "classifier_config": {"n_neighbors": 5, "metric": "euclidean", "weights": "uniform"},
+    "batch_size": 32,
+    "flush_every_n_iteration": 1000
+  }}}
+}
 ```
 
-At 3-minute sampling, `window_size=64` covers ~3.2 hours of process data per classification.
+- **The step sets the run time.** Inference costs about 9.3 ms per window with 52 channels, so the test file at step 1 (8.64M windows) would take ~22 h. At step 8 a new 64-row window starts every 8 rows: 1.08M windows in ~3 h, and every row of the file is still read and covered.
+- `window_size` must match the window the head was trained on; the script reads it from `data/finetune_window.txt`.
+- `worker.n_shots` is required even with a checkpoint; the head ignores it.
+- A job whose checkpoint isn't loaded can still complete, and its output looks the same. The script checks the job's events for `Loading fine-tuned configuration` and stops if it's missing.
+- The output is a CSV of `timestamp,Prediction`, one row per window, where `timestamp` is the window's first row. A long output repeats the header row about every 475K rows ([PLDEV-2973](https://linear.app/archetype-ai/issue/PLDEV-2973)); Step 5 skips those rows.
+
+`--knn` runs the same job without the checkpoint, classifying by a k-nearest-neighbour vote over the n-shot files. Use it for comparison.
+
+### Step 5: Evaluate
 
 ```bash
-# Default config (w=64, k=5, euclidean, uniform)
-python 3_batch_jobs/create_machine_state_job.py --env prod
-
-# Override config from the command line
-python 3_batch_jobs/create_machine_state_job.py --env prod \
-  --name tep-optimized-w32-k11-cos \
-  --window 32 --k 11 --metric cosine --weights uniform
+python 5_evaluate/evaluate_results.py --input validation
+python 5_evaluate/evaluate_results.py --input test
+python 5_evaluate/evaluate_results.py --input validation --compare    # head vs the KNN baseline
 ```
 
-**Shell:**
-```bash
-chmod +x 3_batch_jobs/create_machine_state_job.sh
-./3_batch_jobs/create_machine_state_job.sh
-```
+Window *k* covers input rows *k* × step to *k* × step + 63, so each prediction is matched to its rows by position (and its timestamp checked) using `tep_<input>_truth.csv`. A window is scored only if all its rows come from one run and carry one label; windows across two runs or the fault onset are skipped. The script prints accuracy, the confusion matrix, per-class precision, recall and F1, macro-F1, and fault recall per fault number. Only about 20% of rows are `normal`, so macro-F1 matters more than accuracy: always answering `fault` would already score close to 80% accuracy.
 
-**curl:** See [3_batch_jobs/create_machine_state_job_curl.md](3_batch_jobs/create_machine_state_job_curl.md)
+## 4. Results
 
-### Monitoring Jobs
+Production, `omega_1_5_base`, window 64.
 
-```bash
-curl -s "$BASE_URL/batch/jobs/$JOB_ID" -H "Authorization: Bearer $ATAI_API_KEY"
-curl -s "$BASE_URL/batch/jobs/$JOB_ID/events" -H "Authorization: Bearer $ATAI_API_KEY"
-```
+**Choosing the head (validation runs, step 1):**
 
-### Downloading Outputs
+| Head | Accuracy | Normal recall | Fault recall | Macro-F1 |
+|---|---:|---:|---:|---:|
+| **Seed 0** | **98.8%** | 99.5% | 98.7% | **0.977** |
+| Seed 1 | 98.7% | 99.6% | 98.5% | 0.974 |
+| Seed 2 | 98.7% | 99.5% | 98.5% | 0.975 |
 
-```bash
-python 4_download_outputs/download_outputs.py <job_id> outputs/
-```
+83,126 scored windows. The three seeds land within 0.003 of each other, so on TEP the seed matters little. Every fault is recalled at 94% or better except fault 10 (C feed temperature variation, 83–88%). Seed 0 is used below.
 
-## 6. Evaluation
+**Test runs (scored once, step 8):**
 
-```bash
-python 5_evaluate/evaluate_results.py <job_id>
-```
+The whole 8.64M-row `tep_test.csv` (all 500 testing runs of fault-free operation and of each of the 17 faults) in one job: 1,079,993 windows in 10,133 s (about 2.8 h).
 
-### Full-run comparison
+| Head | Accuracy | Normal recall | Fault recall | Macro-F1 |
+|---|---:|---:|---:|---:|
+| Seed 0 | 98.9% | 99.6% | 98.7% | 0.981 |
 
-Both runs use the contiguous-shot + z-scored + stitched-fault prep shipped 2026-05-25 (`tep_inference_v3.csv` / `tep_normal_v3.csv` / `tep_fault_v3.csv`). Ran on the prod endpoint.
+| Actual / predicted | normal | fault |
+|---|---:|---:|
+| normal | 166,304 | 696 |
+| fault | 10,298 | 780,202 |
 
-#### Default config (w=64, k=5, euclidean, uniform)
+957,500 scored windows (122,493 span a run change or the fault onset). Fault recall by fault number:
 
-```
-  Accuracy:           49.95%
+| Fault | 1 | 2 | 4 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 20 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Recall | 100% | 100% | 100% | 100% | 100% | 100% | 100% | 87% | 100% | 100% | 99% | 100% | 94% | 100% | 99% | 100% | 99% |
 
-  Confusion Matrix:
-                      Pred Normal  Pred Fault
-  Actual Normal           1,651,870       856,030
-  Actual Fault            6,814,270    6,003,567
+The test runs score the same as the validation runs (macro-F1 0.981 vs 0.977), so the head carries over to runs it never saw, which are also twice as long as the training runs. False alarms are rare: 0.4% of normal windows are called `fault`. Most misses (about 8,800 of 10,298) are in faults 10 and 16, the same two that trail on the validation runs.
 
-  Normal:    precision=19.5%, recall=65.9%, F1=0.3011
-  Fault:     precision=87.5%, recall=46.8%, F1=0.6102
-  Macro F1:  0.4556
-```
+## Data attribution
 
-#### Optimized config (w=32, k=11, cosine, uniform)
-
-The grid-search winner picked by macro F1 on `tep_opt_slice_v3.csv` (4,000-row class-balanced slice). On that slice it scored F1 0.714. At full scale:
-
-```
-  Accuracy:           54.28%
-
-  Confusion Matrix:
-                      Pred Normal  Pred Fault
-  Actual Normal           1,607,953       899,947
-  Actual Fault            6,106,296    6,711,573
-
-  Normal:    precision=20.8%, recall=64.1%, F1=0.3146
-  Fault:     precision=88.2%, recall=52.4%, F1=0.6571
-  Macro F1:  0.4858
-```
-
-### Results comparison
-
-| Config | Accuracy | Normal F1 | Fault F1 | Macro F1 |
-|--------|----------|-----------|----------|----------|
-| Default (w=64, k=5, euclidean) | 49.95%     | 0.3011 | 0.6102 | 0.4556     |
-| Optimized (w=32, k=11, cosine) | **54.28%** | 0.3146 | **0.6571** | **0.4858** |
-| Δ | **+4.3pp** | +0.0135 | +0.0469 | +0.0302 |
-
-**Takeaways:**
-
-1. **The optimizer's grid winner does transfer at full scale** (+4.3pp accuracy / +0.03 macro F1 / +0.047 fault F1). This is unusual for this benchmark cohort: SWaT and Volve both saw their `quick_test` grid winners regress on the full run. TEP's full-run distribution (84% fault / 16% normal) is closer to balanced than SWaT's (96/4), so the 4,000-row class-balanced `opt_slice` is a reasonable proxy for full-run F1 — the optimizer is effectively measuring what we care about.
-2. **Both configs systematically over-predict `normal`.** With a 16% normal base rate the model predicts ~50% normal — over-flagging by ~3×. Fault recall caps around 52% as a result. This is the underlying signal-discrimination challenge that prep + grid search can't fix: the 21 distinct fault mechanisms collapsed into a single `fault` class span very different process signatures, so any single decision boundary in embedding space leaves a large fraction of fault windows on the wrong side. The historical "Matches the reported 53.7%" reference noted this exact limitation.
-3. **The stitched-fault fix matters even though the headline number moved little.** Pre-fix, `tep_fault.csv` had ~1,200 normal rows mislabeled as fault — the n-shot library was contaminated. The prior published 53.7% optimized was achieved *despite* that contamination. The new prep's 54.28% is +0.6pp on top with a clean fault library.
-
-### Comparison to previous published baselines
-
-| Config | Prior prep | New prep (z-scored + stitched-fault) |
-|---|---|---|
-| Default | 50.6% / F1 0.461 / fault recall 0.476 | 49.95% / F1 0.456 / fault recall 0.468 |
-| Optimized | 53.7% / F1 0.479 / fault recall 0.521 (w=16, k=3, cosine, distance) | **54.28% / F1 0.486 / fault recall 0.524** (w=32, k=11, cosine, uniform) |
-
-## 7. Config Optimization
-
-```bash
-python 3_batch_jobs/optimize_config.py --env prod
-```
-
-| Parameter | Values | Description |
-|-----------|--------|-------------|
-| `window_size` | 16, 32, 64, 128 | Rows per classification window (× 3 min each) |
-| `n_neighbors` | 3, 5, 7, 11 | KNN neighbors |
-| `metric` | euclidean, cosine, manhattan | Distance metric |
-| `weights` | uniform, distance | KNN weight function |
-
-**96 combinations** in parallel batches of 10. Evaluated against `tep_opt_slice_v3.csv` (4,000-row class-balanced contiguous slice — 2,000 normal + 2,000 fault stitched) instead of the older 200-row `quick_test`. The class-balanced slice gives the optimizer a macro-F1 signal that transfers cleanly to the full-run results (see [Full-run comparison](#full-run-comparison)).
-
-Choose by **F1, not accuracy** — TEP's 84/16 fault/normal distribution makes the accuracy winner susceptible to the trivial always-predict-fault classifier.
-
-### Design Considerations
-
-- **Simulation boundaries**: Each simulation run is 500–960 rows. Sliding windows that cross simulation boundaries see discontinuities. With window=64, this affects ~6% of windows at boundaries.
-- **Pre-fault normal rows**: In faulty simulations, the first 20 (training) or 160 (testing) rows are normal operation before the fault is introduced. These are correctly labeled `normal`.
-- **Fault diversity**: The 21 faults range from easy step changes to hard-to-detect slow drifts and unknown mechanisms. Binary classification aggregates all faults together — this is the headline ceiling on what KNN over a generic encoder can deliver here.
-- **Stitched fault block**: `tep_fault.csv` and the fault half of `tep_opt_slice.csv` are stitched from 3 contiguous fault runs each (the longest available are ~800 rows). Each stitch boundary produces 1 chimeric window across the join — `window_size − 1` total bad windows in exchange for a clean fault library.
-
-## Data Attribution
-
-Tennessee Eastman Process simulation data from [Rieth et al. (2017)](https://dataverse.harvard.edu/dataset.xhtml?persistentId=doi:10.7910/DVN/6C3JR1), Harvard Dataverse. Original process by Downs & Vogel (1993), Eastman Chemical Company. CSV version from [Kaggle (afrniomelo)](https://www.kaggle.com/datasets/afrniomelo/tep-csv).
-
-## API Reference
-
-### Files API
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/v0.5/files/uploads/initiate` | POST | Initiate upload, get presigned URLs |
-| `{presigned_url}` | PUT | Upload part directly to S3 |
-| `/v0.5/files/uploads/{upload_id}/complete` | POST | Finalize upload with ETags |
-| `/v0.5/files/uploads/{upload_id}/abort` | POST | Cancel in-progress upload |
-
-### Batch Jobs API
-
-| Endpoint | Method | Description |
-|----------|--------|-------------|
-| `/v0.5/batch/jobs` | POST | Create a batch job |
-| `/v0.5/batch/jobs` | GET | List all jobs |
-| `/v0.5/batch/jobs/{job_id}` | GET | Get job status |
-| `/v0.5/batch/jobs/{job_id}/events` | GET | Get job events/logs |
-| `/v0.5/batch/jobs/{job_id}/outputs` | GET | List output artifacts |
+Tennessee Eastman Process simulation data from Rieth, C. A., Amsel, B. D., Tran, R., & Cook, M. B. (2017), [Additional Tennessee Eastman Process Simulation Data for Anomaly Detection Evaluation](https://dataverse.harvard.edu/dataset.xhtml?persistentId=doi:10.7910/DVN/6C3JR1), Harvard Dataverse, released under the dataset's own terms (a public domain dedication). Original process by Downs & Vogel (1993), Eastman Chemical Company. CSV version from [Kaggle (afrniomelo)](https://www.kaggle.com/datasets/afrniomelo/tep-csv).
 
 ## License
 
-Apache 2.0
+The code is licensed under [Apache 2.0](LICENSE). The dataset is subject to its own terms; see [Data attribution](#data-attribution).
